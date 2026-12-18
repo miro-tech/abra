@@ -41,8 +41,116 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "=== ls oguz_out ==="
+          ls -la oguz_out || true
           python3 - <<'PY'
-          # ... (код выше) ...
+          import base64, json, re, socket
+          from pathlib import Path
+
+          _cache: dict[str, str] = {}
+
+          def resolve_host(host: str) -> str:
+              if host in _cache:
+                  return _cache[host]
+              try:
+                  socket.inet_aton(host)
+                  _cache[host] = host
+                  return host
+              except OSError:
+                  pass
+              try:
+                  ip = socket.gethostbyname(host) or host
+              except socket.gaierror as e:
+                  print(f"   !! DNS fail: {host} ({e})")
+                  ip = host
+              _cache[host] = ip
+              return ip
+
+          def parse_link(link: str):
+              m = re.match(r'^([A-Za-z0-9]+)://(.*)$', link)
+              if not m:
+                  return None
+              scheme, rest = m.group(1), m.group(2)
+              frag = ''
+              if '#' in rest:
+                  rest, frag = rest.split('#', 1); frag = '#' + frag
+              query = ''
+              if '?' in rest:
+                  rest, query = rest.split('?', 1); query = '?' + query
+              path = ''
+              if '/' in rest:
+                  rest, path = rest.split('/', 1); path = '/' + path
+              if '@' in rest:
+                  userinfo, hostport = rest.rsplit('@', 1); userinfo += '@'
+              else:
+                  userinfo, hostport = '', rest
+              if hostport.startswith('['):
+                  end = hostport.find(']')
+                  host = hostport[:end+1] if end != -1 else hostport
+                  port_part = hostport[end+1:] if end != -1 else ''
+              elif ':' in hostport:
+                  host, port = hostport.rsplit(':', 1); port_part = ':' + port
+              else:
+                  host, port_part = hostport, ''
+              return scheme, userinfo, host, port_part, path, query, frag
+
+          def rewrite_vmess(link: str) -> str:
+              rest = link[len('vmess://'):]
+              try:
+                  if rest.startswith('{'):
+                      obj = json.loads(rest)
+                      if 'add' in obj:
+                          obj['add'] = resolve_host(obj['add'])
+                      return 'vmess://' + json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+                  pad = '=' * ((4 - len(rest) % 4) % 4)
+                  obj = json.loads(base64.b64decode(rest + pad).decode('utf-8'))
+                  if 'add' in obj:
+                      obj['add'] = resolve_host(obj['add'])
+                  nb64 = base64.b64encode(
+                      json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode()
+                  ).decode().rstrip('=')
+                  return 'vmess://' + nb64
+              except Exception as e:
+                  print(f"   !! vmess parse fail: {e}")
+                  return link
+
+          def rewrite(link: str) -> str:
+              m = re.match(r'^([A-Za-z0-9]+)://', link)
+              if not m:
+                  return link
+              scheme = m.group(1).lower()
+              if scheme == 'vmess':
+                  return rewrite_vmess(link)
+              parts = parse_link(link)
+              if not parts:
+                  return link
+              scheme, userinfo, host, port_part, path, query, frag = parts
+              bare = host.strip('[]')
+              ip = resolve_host(bare)
+              new_host = f'[{ip}]' if (':' in ip and host.startswith('[')) else ip
+              if scheme in ('hysteria', 'hysteria2', 'hy2') and query:
+                  query = re.sub(r'([?&])(sni|peer)=[^&#]*', r'\1\2=127.0.0.1', query)
+              return f'{scheme}://{userinfo}{new_host}{port_part}{path}{query}{frag}'
+
+          src = Path('oguz_out/links.txt')
+          dst = Path('oguz_out/abra.txt')
+          if not src.exists():
+              print('!! links.txt not found — skipping abra.txt')
+              raise SystemExit(0)
+
+          out, changed, total = [], 0, 0
+          for raw in src.read_text(encoding='utf-8').splitlines():
+              line = raw.strip()
+              if not line:
+                  continue
+              total += 1
+              new = rewrite(line)
+              if new != line:
+                  changed += 1
+              out.append(new)
+
+          dst.write_text('\n'.join(out) + ('\n' if out else ''), encoding='utf-8')
+          print(f'>> abra.txt: {total} link(s), {changed} rewritten')
           PY
 
       - name: Update gist
