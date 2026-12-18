@@ -2,11 +2,11 @@ name: Oguz Demo Fetch
 
 on:
   schedule:
-    - cron: '0 */6 * * *'      # каждые 6 часов
+    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       skip_demo:
-        description: "Не заказывать demo (только /me + subscription)"
+        description: "Не заказывать demo"
         type: boolean
         default: false
       fetch_remote:
@@ -33,58 +33,52 @@ jobs:
         run: |
           set -euo pipefail
           ARGS="-o oguz_out"
-          if [ "$SKIP_DEMO" = "true" ]; then ARGS="$ARGS --skip-demo"; fi
-          if [ "$FETCH_REMOTE" = "true" ]; then ARGS="$ARGS --fetch-remote"; fi
-          echo ">> python3 oguz_demo_fetch.py $ARGS"
+          [ "$SKIP_DEMO" = "true" ]   && ARGS="$ARGS --skip-demo"
+          [ "$FETCH_REMOTE" = "true" ] && ARGS="$ARGS --fetch-remote"
           python3 oguz_demo_fetch.py $ARGS
+
+      - name: Rewrite hosts → IP (hysteria SNI → 127.0.0.1) → abra.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          # ... (код выше) ...
+          PY
 
       - name: Update gist
         env:
           GH_TOKEN: ${{ secrets.gist_token }}
-          GIST_ID: ${{ secrets.gist_id }}
+          GIST_ID:  ${{ secrets.gist_id }}
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import base64, json, os
           from pathlib import Path
-
-          gist_id = os.environ["GIST_ID"]
           out = Path("oguz_out")
           files = {}
           for p in sorted(out.iterdir()):
-              if not p.is_file():
-                  continue
+              if not p.is_file(): continue
               raw = p.read_bytes()
-              try:
-                  content = raw.decode("utf-8")
-              except UnicodeDecodeError:
-                  content = "base64:" + base64.b64encode(raw).decode()
-              # gist не любит пустые файлы
-              if not content.strip():
-                  content = "(empty)"
+              try: content = raw.decode("utf-8")
+              except UnicodeDecodeError: content = "base64:" + base64.b64encode(raw).decode()
+              if not content.strip(): content = "(empty)"
               files[p.name] = {"content": content}
-
           Path("/tmp/gist_payload.json").write_text(
-              json.dumps({"files": files}, ensure_ascii=False),
-              encoding="utf-8",
-          )
+              json.dumps({"files": files}, ensure_ascii=False), encoding="utf-8")
           print(f">> prepared {len(files)} files: {sorted(files)}")
           PY
-
           curl -fsSL -X PATCH \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             -H "Content-Type: application/json" \
             --data @/tmp/gist_payload.json \
-            "https://api.github.com/gists/$GIST_ID" \
-            > /tmp/gist_resp.json
-
+            "https://api.github.com/gists/$GIST_ID" > /tmp/gist_resp.json
           python3 -c "import json; d=json.load(open('/tmp/gist_resp.json')); \
-            print('>> gist updated:', d.get('html_url')); \
+            print('>> gist:', d.get('html_url')); \
             print('>> files:', ', '.join(sorted(d.get('files',{}).keys())))"
 
-      - name: Upload artifact (fallback, если gist недоступен)
+      - name: Upload artifact (fallback)
         if: always()
         uses: actions/upload-artifact@v4
         with:
